@@ -108,7 +108,6 @@ class BattleCityEnv(gym.Env):
         self.rew_stuck = -0.001 
         self.rew_brick = 0.0 
         
-        self.rew_dist = 0.0 
         self.prev_min_dist = 999.0
 
         # RAM Addresses
@@ -151,8 +150,7 @@ class BattleCityEnv(gym.Env):
         self.prev_enemies = [] # Track enemy state for defense logic
         
         # Path-Based Reward Cache
-        self.cached_path_length = 999
-        self.path_recalc_counter = 0
+        self.path_origin = None
         self.PATH_RECALC_INTERVAL = 5  # Recalculate every 5 steps
 
 
@@ -220,6 +218,7 @@ class BattleCityEnv(gym.Env):
         self.raw_env.reset()
         self.steps_in_episode = 0
         self.episode_score = 0.0
+        self.path_origin = None
         self.episode_kills = 0
         self.level_cleared = False
         self.base_active_latch = False # Reset Latch
@@ -382,21 +381,6 @@ class BattleCityEnv(gym.Env):
         if self.enemy_count >= 20 and not self.level_cleared:
              reward += self.rew_time
         
-        # 2. PATH-BASED REWARD (Smart Magnet)
-        # Instead of Euclidean distance, use BFS path length
-        self.path_recalc_counter += 1
-        
-        if self.path_recalc_counter >= self.PATH_RECALC_INTERVAL:
-            self.path_recalc_counter = 0
-            # Find nearest enemy and calculate path length
-            new_path_length = self._get_path_length_to_nearest_enemy(p_x, p_y, current_enemies)
-            
-            if new_path_length < self.cached_path_length and new_path_length < 200:
-                reward += self.rew_dist  # Moved closer along path!
-                info['reward_events'].append(f"PATH (+{self.rew_dist})")
-            
-            self.cached_path_length = new_path_length
-
         # Condition 1: Kills Limit (Only if full game)
         # If enemy_count < 20, we don't grant win for killing all (because there aren't 20)
         # unless we explicitly want to logic that out. 
@@ -428,6 +412,7 @@ class BattleCityEnv(gym.Env):
         curr_lives = int(ram[self.ADDR_LIVES])
         if curr_lives < 10 and self.prev_lives < 10:
              if curr_lives < self.prev_lives:
+                self.path_origin = None
                 reward += self.rew_death
                 info['reward_events'].append(f"DIED ({self.rew_death})")
         self.prev_lives = curr_lives
@@ -531,6 +516,26 @@ class BattleCityEnv(gym.Env):
         if self.steps_in_episode >= self.MAX_STEPS:
             truncated = True 
 
+        observation = self._get_obs()
+        path_reward = 0.0
+        # The high bit marks a live tank; the 0xE0/0xF0 states are spawn animations.
+        if terminated or truncated or not self.base_active_latch or not (0x80 <= ram[0xA0] < 0xE0):
+            self.path_origin = None
+        elif self.rew_dist and self.steps_in_episode % self.PATH_RECALC_INTERVAL == 0:
+            position = ((p_x - 16) // 4, (p_y - 16) // 4)
+            if self.path_origin is not None and position != self.path_origin:
+                # Tank slots 0 and 1 belong to the two players. Slots 2..7 are enemies.
+                targets = {
+                    ((int(ram[0x90 + slot]) - 16) // 4, (int(ram[0x98 + slot]) - 16) // 4)
+                    for slot in range(2, 8) if 0x80 <= ram[0xA0 + slot] < 0xE0
+                }
+                if self._moved_closer(observation[:, :, -1], self.path_origin, position, targets):
+                    path_reward = self.rew_dist
+                    info['reward_events'].append(f"PATH (+{path_reward})")
+            self.path_origin = position
+
+        info['path_reward'] = path_reward
+        reward += path_reward
         self.episode_score += reward
         info['score'] = self.episode_score
         
@@ -547,7 +552,7 @@ class BattleCityEnv(gym.Env):
         else:
             info['closest_enemy_dist'] = 999.0
         
-        return self._get_obs(), reward, terminated, truncated, info
+        return observation, reward, terminated, truncated, info
 
     def render(self, mode='human'):
         try:
@@ -620,61 +625,29 @@ class BattleCityEnv(gym.Env):
             
         return player_pos, enemies
 
-    def _get_path_length_to_nearest_enemy(self, p_x, p_y, enemies):
-        """
-        Calculate BFS path length from player to nearest enemy.
-        Returns path length (in grid cells) or 999 if no path found.
-        """
-        if not enemies:
-            return 999
-        
-        try:
-            grid_map = self._get_tactical_map()
-        except:
-            return 999
-        
-        # Find nearest enemy by Euclidean (to pick target)
-        min_dist = 999.0
-        target_x, target_y = 0, 0
-        
-        for e in enemies:
-            if e['hp'] > 0 or (e['x'] != 0 or e['y'] != 0):
-                d = np.sqrt((e['x'] - p_x)**2 + (e['y'] - p_y)**2)
-                if d < min_dist:
-                    min_dist = d
-                    target_x, target_y = e['x'], e['y']
-        
-        if target_x == 0 and target_y == 0:
-            return 999
-        
-        # Convert to grid coords (52x52 over 208x208 play area)
-        # Map area: 16:224 pixels. Grid: 52 cells -> 4px per cell.
-        gx_start = max(0, min(51, int((p_x - 16) / 4)))
-        gy_start = max(0, min(51, int((p_y - 16) / 4)))
-        gx_end   = max(0, min(51, int((target_x - 16) / 4)))
-        gy_end   = max(0, min(51, int((target_y - 16) / 4)))
-        
-        # Quick BFS
-        queue = [(gx_start, gy_start, 0)]  # x, y, distance
-        visited = set([(gx_start, gy_start)])
-        
-        while queue:
-            cx, cy, dist = queue.pop(0)
-            
-            if cx == gx_end and cy == gy_end:
-                return dist
-            
-            if dist > 100:  # Limit search depth
-                continue
-            
-            for dx, dy in [(0,1), (0,-1), (1,0), (-1,0)]:
-                nx, ny = cx + dx, cy + dy
-                if 0 <= nx < 52 and 0 <= ny < 52:
-                    if (nx, ny) not in visited:
-                        val = grid_map[ny, nx]
-                        # Passable: 0 (empty), 80 (enemy), 150 (player)
-                        if val == 0 or val == 80 or val == 150:
-                            visited.add((nx, ny))
-                            queue.append((nx, ny, dist + 1))
-        
-        return 999  # No path found
+    @staticmethod
+    def _moved_closer(grid, origin, position, targets):
+        """Compare both player positions against the same live enemies and terrain."""
+        height, width = grid.shape
+        def inside(cell):
+            x, y = cell
+            return 0 <= x < width and 0 <= y < height
+
+        if not inside(origin) or not inside(position) or origin == position:
+            return False
+
+        # A multi-source BFS gives the shortest path to any reachable enemy.
+        distances = {cell: 0 for cell in targets if inside(cell)}
+        queue = deque(distances)
+        passable = ((grid == 0) | (grid == 80) | (grid == 150)).tolist()
+        while queue and (origin not in distances or position not in distances):
+            x, y = queue.popleft()
+            for neighbor in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
+                if not inside(neighbor) or neighbor in distances:
+                    continue
+                nx, ny = neighbor
+                if passable[ny][nx]:
+                    distances[neighbor] = distances[x, y] + 1
+                    queue.append(neighbor)
+
+        return origin in distances and position in distances and distances[position] < distances[origin]
